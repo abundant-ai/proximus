@@ -11,17 +11,16 @@
 # stdout contract (parsed by submissions.py): `subject=<s>` then `hash=<sha>`,
 # plus `committed=1` when the harness itself made the commit.
 cd "$wd" || { echo "workspace directory missing" >&2; exit 3; }
-# Snapshot mode is chosen once, at setup (ensure_git.sh), and kept for the
-# whole run, even if git appears later: see snapshot_store.py.
-store="${snapshot_dir:-/tmp/proximus/snapshots}"
-if [ -f "$store/mode" ] && [ -f "$store/snapshot_store.py" ]; then
-    exec python3 "$store/snapshot_store.py" record
+# No git at setup: the harness passes submission_mode=snapshot and the
+# store's source for the whole run (see snapshot_store.py). The source comes
+# from the harness on every call, never from the sandbox's disk.
+if [ "${submission_mode:-}" = snapshot ]; then
+    exec python3 -c "$snapshot_helper" record
 fi
-if ! command -v git >/dev/null 2>&1; then
-    echo "git is not installed in the task image, and the snapshot store" \
-        "in $store is missing (was it deleted?)" >&2
+command -v git >/dev/null 2>&1 || {
+    echo "git is not installed in the task image" >&2
     exit 7
-fi
+}
 
 git config user.email >/dev/null 2>&1 || git config user.email proximus@localhost
 git config user.name >/dev/null 2>&1 || git config user.name Proximus

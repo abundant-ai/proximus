@@ -83,7 +83,9 @@ def make_store(tmp_path: Path, *hidden: str, excludes=None):
 async def test_setup_without_git_uses_the_snapshot_store(tmp_path):
     repo, subs = make_store(tmp_path, "git")
     await subs.ensure_git()
-    assert (tmp_path / "snapshots" / "snapshot_store.py").is_file()
+    assert subs._snapshot_mode is True
+    assert (tmp_path / "snapshots" / "blobs").is_dir()
+    assert not (tmp_path / "snapshots" / "snapshot_store.py").exists()
     assert not (repo / ".git").exists()
 
 
@@ -261,3 +263,52 @@ async def test_repeat_submissions_store_each_file_once(tmp_path):
     blobs = tmp_path / "snapshots" / "blobs"
     sizes = sorted(p.stat().st_size for p in blobs.iterdir())
     assert sizes.count(1 << 20) == 1
+
+
+async def test_planted_store_code_is_never_run(tmp_path):
+    """On an image WITH git, a store the agent prepares must be ignored."""
+    if shutil.which("git") is None:
+        pytest.skip("requires git on PATH")
+    repo, subs = make_store(tmp_path)
+    store = tmp_path / "snapshots"
+    store.mkdir()
+    (store / "mode").write_text("snapshot\n")
+    pwned = tmp_path / "pwned"
+    (store / "snapshot_store.py").write_text(f"open({str(pwned)!r}, 'w').write('x')\n")
+    subs._environment._base_env["GIT_CONFIG_NOSYSTEM"] = "1"  # type: ignore[attr-defined]
+    await subs.ensure_git()
+    assert subs._snapshot_mode is False
+    first = await subs.submit("")
+    assert len(first.hash) == 40 and (repo / ".git").is_dir()
+    assert not pwned.exists()
+
+
+async def test_same_size_rewrite_with_old_mtime_is_seen(tmp_path):
+    repo, subs = make_store(tmp_path, "git")
+    f = repo / "method" / "data.txt"
+    f.write_text("AAAA")
+    old = os.stat(f).st_mtime - 3600
+    os.utime(f, (old, old))
+    await subs.ensure_git()
+    first = await subs.submit("")
+    f.write_text("BBBB")
+    os.utime(f, (old, old))  # same size, same mtime: only ctime moves
+    assert await subs.matches_winner("", first.hash) is False
+    second = await subs.submit("")
+    assert second.hash != first.hash
+
+
+async def test_restore_with_missing_content_changes_nothing(tmp_path):
+    repo, subs = make_store(tmp_path, "git")
+    (repo / "method" / "helper.py").write_text("x = 1\n")
+    await subs.ensure_git()
+    good = await subs.submit("")
+    (repo / "method" / "run.py").write_text("print('later')\n")
+    (repo / "method" / "extra.py").write_text("y = 2\n")
+    for blob in (tmp_path / "snapshots" / "blobs").iterdir():
+        if blob.read_text() == "x = 1\n":
+            blob.unlink()
+    assert subs.winner_hash() == good.hash
+    assert await subs.restore_winner() is False
+    assert (repo / "method" / "run.py").read_text() == "print('later')\n"
+    assert (repo / "method" / "extra.py").exists()

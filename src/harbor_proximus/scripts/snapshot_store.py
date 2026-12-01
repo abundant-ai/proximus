@@ -1,10 +1,16 @@
 """Submission store for task images without git.
 
 The shell scripts use git when the image has it at setup. When it does not,
-ensure_git.sh writes this file into the snapshot directory together with a
-``mode`` marker, and every later script hands its work to it for the rest of
-the run (even if the agent installs git meanwhile). A task image therefore
-never has to install git for Proximus.
+ensure_git.sh runs this program's ``init`` and the harness remembers that
+choice: every later script is called with ``submission_mode=snapshot`` and
+this source in ``snapshot_helper``, and runs it with ``python3 -c``. Nothing
+is ever executed from the sandbox's disk, so the agent cannot plant code
+that runs as root, and installing git mid-run does not switch paths. A task
+image therefore never has to install git for Proximus.
+
+The store lives in ``snapshot_dir`` (default /var/lib/proximus/snapshots).
+When running as root, the store and its parent must be real directories
+owned by root and not writable by others, or every command refuses to run.
 
 A submission is a manifest of the workspace's regular files and symlinks,
 named by the sha256 of that manifest (64 hex characters, which the harness
@@ -18,11 +24,12 @@ exit codes out.
 Semantics that differ from the git path, on purpose:
 - Restore makes the kept part of the workspace exactly the submitted tree:
   kept files that are not in the winner are removed (git checkout -f would
-  leave untracked files). Excluded paths are never touched.
+  leave untracked files). Excluded paths are left alone, except inside a
+  directory that the winner replaces with a file.
 - Only regular files and symlinks are kept, like git. FIFOs, sockets and
   device files are skipped. Empty directories are not recorded.
 
-Usage: python3 snapshot_store.py init|record|match|restore
+Usage: python3 -c "$snapshot_helper" init|record|match|restore
 Runs as root. Standard library only, Python 3.6 or newer.
 """
 
@@ -33,8 +40,9 @@ import re
 import shutil
 import stat
 import sys
+import time
 
-STORE = os.path.dirname(os.path.abspath(__file__))
+STORE = os.environ.get("snapshot_dir") or "/var/lib/proximus/snapshots"
 BLOBS = os.path.join(STORE, "blobs")
 TREES = os.path.join(STORE, "trees")
 REFS = os.path.join(STORE, "refs")
@@ -45,11 +53,31 @@ SUBJECT = "Proximus submission snapshot"
 # (the git path keeps .timer in .git/info/exclude and git never tracks .git).
 ALWAYS_EXCLUDED = ["/.timer/", ".git/"]
 CHUNK = 1 << 20
+RACY_NS = 3 * 10**9
 
 
 def fail(message, code):
     print(message, file=sys.stderr)
     sys.exit(code)
+
+
+def check_store():
+    """Refuse a store that the agent could have prepared: when running as
+    root, the store and its parent must be real root-owned directories that
+    no one else can write."""
+    if not os.path.isdir(STORE):
+        fail("the snapshot store in %s is missing (was it deleted?)" % STORE, 7)
+    if os.geteuid() != 0:
+        return
+    for path in (os.path.dirname(STORE), STORE):
+        st = os.lstat(path)
+        if (
+            stat.S_ISLNK(st.st_mode)
+            or not stat.S_ISDIR(st.st_mode)
+            or st.st_uid != 0
+            or st.st_mode & 0o022
+        ):
+            fail("the snapshot store in %s is not safe to use" % STORE, 7)
 
 
 def workdir():
@@ -60,7 +88,7 @@ def workdir():
 
 
 def atomic_write(path, data):
-    tmp = path + ".part"
+    tmp = "%s.part-%d" % (path, os.getpid())
     with open(tmp, "wb") as f:
         f.write(data)
     os.replace(tmp, path)
@@ -197,21 +225,25 @@ def snapshot(wd):
     patterns = load_patterns()
     cache = load_statcache()
     new_cache = {}
+    now = time.time_ns() if hasattr(time, "time_ns") else int(time.time() * 1e9)
     entries = []
     for rel, full, st in walk(wd, patterns):
         if stat.S_ISLNK(st.st_mode):
             entries.append([rel, "link", 0, os.readlink(full)])
             continue
-        key = [st.st_size, st.st_mtime_ns, st.st_ino, st.st_mode]
+        key = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_mode]
         hit = cache.get(rel)
-        if hit and hit[:4] == key and os.path.exists(os.path.join(BLOBS, hit[4])):
-            digest = hit[4]
+        if hit and hit[:5] == key and os.path.exists(os.path.join(BLOBS, hit[5])):
+            digest = hit[5]
         else:
             try:
                 digest = store_blob(full)
             except OSError:
                 continue  # unreadable or vanished mid-walk: git would skip it too
-        new_cache[rel] = key + [digest]
+        # Like git's racy-clean rule: a file changed within the last few
+        # seconds may change again without a visible timestamp change.
+        if now - st.st_mtime_ns > RACY_NS and now - st.st_ctime_ns > RACY_NS:
+            new_cache[rel] = key + [digest]
         entries.append([rel, "file", stat.S_IMODE(st.st_mode), digest])
     manifest = json.dumps(entries, separators=(",", ":"), sort_keys=True).encode(
         "utf-8", "surrogateescape"
@@ -244,14 +276,16 @@ def is_live_ref(commit):
 
 
 def cmd_init():
-    for d in (STORE, BLOBS, TREES, REFS):
-        os.makedirs(d, exist_ok=True)
+    os.makedirs(os.path.dirname(STORE), mode=0o755, exist_ok=True)
+    os.makedirs(STORE, mode=0o700, exist_ok=True)
     os.chmod(STORE, 0o700)
+    check_store()
+    for d in (BLOBS, TREES, REFS):
+        os.makedirs(d, exist_ok=True)
     patterns = os.environ.get("exclude_patterns", "").strip()
     atomic_write(EXCLUDES, (patterns + "\n").encode())
-    atomic_write(os.path.join(STORE, "mode"), b"snapshot\n")
     workdir()
-    print("initialized")
+    print("snapshot")
 
 
 def cmd_record():
@@ -362,6 +396,13 @@ def cmd_restore():
         entries = json.loads(f.read().decode("utf-8", "surrogateescape"))
     if not all(safe_rel(e[0]) for e in entries):
         fail("checkout failed: snapshot holds an unsafe path", 4)
+    missing = [
+        e[0]
+        for e in entries
+        if e[1] == "file" and not os.path.isfile(os.path.join(BLOBS, e[3]))
+    ]
+    if missing:
+        fail("checkout failed: stored content missing for %s" % missing[0], 4)
     try:
         end_state, _ = snapshot(wd)
         atomic_write(os.path.join(STORE, "end-state"), (end_state + "\n").encode())
@@ -379,15 +420,18 @@ def cmd_restore():
     for rel, kind, mode, value in entries:
         make_parents(wd, rel, owner)
         target = os.path.join(wd, rel)
-        if os.path.lexists(target):
-            remove_path(target)
+        tmp = target + ".proximus-restore"
+        if os.path.lexists(tmp):
+            remove_path(tmp)
+        # The new content is complete on disk before the old path goes away.
         if kind == "link":
-            os.symlink(value, target)
+            os.symlink(value, tmp)
         else:
-            tmp = target + ".proximus-restore"
             shutil.copyfile(os.path.join(BLOBS, value), tmp)
             os.chmod(tmp, mode)
-            os.replace(tmp, target)
+        if os.path.isdir(target) and not os.path.islink(target):
+            shutil.rmtree(target)
+        os.replace(tmp, target)
         chown(target, owner)
     prune_empty_dirs(wd, touched)
     print("restored")
@@ -402,4 +446,6 @@ if __name__ == "__main__":
     }
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         fail("usage: snapshot_store.py init|record|match|restore", 2)
+    if sys.argv[1] != "init":
+        check_store()
     commands[sys.argv[1]]()
