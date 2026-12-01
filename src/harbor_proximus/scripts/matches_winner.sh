@@ -6,6 +6,12 @@
 # Inputs as exec env vars: wd, winner, commit. stdout contract: `matched`.
 # Runs as root (see record_commit.sh).
 cd "$wd" || { echo "workspace directory missing" >&2; exit 3; }
+# No git at setup: the harness passes submission_mode=snapshot and the
+# store's source for the whole run (see snapshot_store.py). The source comes
+# from the harness on every call, never from the sandbox's disk.
+if [ "${submission_mode:-}" = snapshot ]; then
+    exec python3 -I -c "$snapshot_helper" match
+fi
 git rev-parse -q --verify "$winner^{commit}" >/dev/null || exit 1
 case "$commit" in
     ""|HEAD|head)

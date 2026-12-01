@@ -60,6 +60,9 @@ class Submissions:
         self._git_excludes = list(git_excludes or [])
         self._submission_timeout_sec = int(submission_timeout_sec)
         self._submissions: list[dict[str, Any]] = []
+        # Set by ensure_git when the image has no git: every later script
+        # then runs the snapshot store, with its source passed in the env.
+        self._snapshot_mode = False
 
     def _git_exec(self, script: str, env: dict[str, str], timeout_sec: int):
         """Run a harness git script as root, not as the agent user.
@@ -69,6 +72,12 @@ class Submissions:
         git subcommand in every script inherits it, on any task image, without
         mutating the image's git config. Without it, every submit fails on
         an image that lacks the setting, and the trial is left ungradable."""
+        if self._snapshot_mode:
+            env = {
+                **env,
+                "submission_mode": "snapshot",
+                "snapshot_helper": utils.read_script("snapshot_store.py"),
+            }
         return self._environment.exec(
             script,
             env={
@@ -90,6 +99,8 @@ class Submissions:
                 # Newline-joined: gitwildmatch patterns cannot contain
                 # newlines, so the join is unambiguous for the script.
                 "exclude_patterns": "\n".join(self._git_excludes),
+                # Used only when the image has no git (see ensure_git.sh).
+                "snapshot_helper": utils.read_script("snapshot_store.py"),
             },
             GIT_TIMEOUT_SEC,
         )
@@ -99,6 +110,8 @@ class Submissions:
                 f"workspace cannot host submissions: "
                 f"{tools.truncate_middle(detail, 300)}"
             )
+        lines = str(result.stdout or "").strip().splitlines()
+        self._snapshot_mode = bool(lines) and lines[-1].strip() == "snapshot"
 
     async def submit(self, ref: str, *, auto: bool = False) -> Submission:
         """Pin ``ref`` as the next submission and record the row. Raises

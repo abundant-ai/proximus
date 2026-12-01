@@ -11,10 +11,17 @@
 # Inputs as exec env vars (submissions.py): wd — the workspace directory.
 # Runs as root (see record_commit.sh): the agent user may not be able to
 # invoke git at all.
-command -v git >/dev/null 2>&1 || {
-    echo "git is not installed in the task image" >&2
+# No git in the image: keep submissions in the snapshot store instead, so a
+# task image never has to install git for Proximus (needs python3). `init`
+# prints "snapshot", and the harness then runs every later script in that
+# mode for the whole run, even if git is installed meanwhile.
+if ! command -v git >/dev/null 2>&1; then
+    if command -v python3 >/dev/null 2>&1 && [ -n "${snapshot_helper:-}" ]; then
+        exec python3 -I -c "$snapshot_helper" init
+    fi
+    echo "git is not installed in the task image, and python3 is not either" >&2
     exit 7
-}
+fi
 cd "$wd" || { echo "workspace directory missing: $wd" >&2; exit 3; }
 
 status=ok
