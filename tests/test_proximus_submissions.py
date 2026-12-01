@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from harbor.environments.base import ExecResult
 
+from harbor_proximus import utils
 from harbor_proximus.submissions import (
     DEFAULT_SUBMISSION_TIMEOUT_SEC,
     SubmissionError,
@@ -307,7 +308,12 @@ async def test_ensure_git_passes_wd_out_of_band(tmp_path: Path):
     subs = make_submissions(tmp_path, env)
     await subs.ensure_git()
     call = env.exec_calls[0]
-    assert call["env"] == {**git_safe_env(), "wd": "/app", "exclude_patterns": ""}
+    assert call["env"] == {
+        **git_safe_env(),
+        "wd": "/app",
+        "exclude_patterns": "",
+        "snapshot_helper": utils.read_script("snapshot_store.py"),
+    }
     assert "is-inside-work-tree" in call["command"]
     assert call["user"] == "root"
 

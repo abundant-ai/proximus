@@ -90,6 +90,8 @@ class Submissions:
                 # Newline-joined: gitwildmatch patterns cannot contain
                 # newlines, so the join is unambiguous for the script.
                 "exclude_patterns": "\n".join(self._git_excludes),
+                # Used only when the image has no git (see ensure_git.sh).
+                "snapshot_helper": utils.read_script("snapshot_store.py"),
             },
             GIT_TIMEOUT_SEC,
         )

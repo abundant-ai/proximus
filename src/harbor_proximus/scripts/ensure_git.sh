@@ -11,10 +11,21 @@
 # Inputs as exec env vars (submissions.py): wd — the workspace directory.
 # Runs as root (see record_commit.sh): the agent user may not be able to
 # invoke git at all.
-command -v git >/dev/null 2>&1 || {
-    echo "git is not installed in the task image" >&2
+if ! command -v git >/dev/null 2>&1; then
+    # No git in the image: keep submissions as tar snapshots instead, so a
+    # task image never has to install git for Proximus. Needs python3.
+    store="${snapshot_dir:-/tmp/proximus/snapshots}"
+    if command -v python3 >/dev/null 2>&1 && [ -n "${snapshot_helper:-}" ]; then
+        mkdir -p "$store" && chmod 700 "$store" &&
+            printf '%s\n' "$snapshot_helper" > "$store/snapshot_store.py" || {
+            echo "could not create the snapshot store in $store" >&2
+            exit 7
+        }
+        exec python3 "$store/snapshot_store.py" init
+    fi
+    echo "git is not installed in the task image, and python3 is not either" >&2
     exit 7
-}
+fi
 cd "$wd" || { echo "workspace directory missing: $wd" >&2; exit 3; }
 
 status=ok

@@ -11,10 +11,14 @@
 # stdout contract (parsed by submissions.py): `subject=<s>` then `hash=<sha>`,
 # plus `committed=1` when the harness itself made the commit.
 cd "$wd" || { echo "workspace directory missing" >&2; exit 3; }
-command -v git >/dev/null 2>&1 || {
+if ! command -v git >/dev/null 2>&1; then
+    # No git in the image: the snapshot store that ensure_git.sh set up
+    # does the same job (see snapshot_store.py).
+    store="${snapshot_dir:-/tmp/proximus/snapshots}"
+    [ -f "$store/snapshot_store.py" ] && exec python3 "$store/snapshot_store.py" record
     echo "git is not installed in the task image" >&2
     exit 7
-}
+fi
 
 git config user.email >/dev/null 2>&1 || git config user.email proximus@localhost
 git config user.name >/dev/null 2>&1 || git config user.name Proximus
