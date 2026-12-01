@@ -11,10 +11,13 @@
 # Inputs as exec env vars (submissions.py): wd — the workspace directory.
 # Runs as root (see record_commit.sh): the agent user may not be able to
 # invoke git at all.
-if ! command -v git >/dev/null 2>&1; then
-    # No git in the image: keep submissions as tar snapshots instead, so a
-    # task image never has to install git for Proximus. Needs python3.
-    store="${snapshot_dir:-/tmp/proximus/snapshots}"
+# No git in the image: keep submissions in the snapshot store instead, so a
+# task image never has to install git for Proximus (needs python3). The mode
+# marker written by `init` makes every later script use the store for the
+# whole run, even if git is installed meanwhile. A store left by an earlier
+# setup call in this sandbox is kept.
+store="${snapshot_dir:-/tmp/proximus/snapshots}"
+if [ -f "$store/mode" ] || ! command -v git >/dev/null 2>&1; then
     if command -v python3 >/dev/null 2>&1 && [ -n "${snapshot_helper:-}" ]; then
         mkdir -p "$store" && chmod 700 "$store" &&
             printf '%s\n' "$snapshot_helper" > "$store/snapshot_store.py" || {

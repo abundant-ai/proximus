@@ -1,32 +1,50 @@
 """Submission store for task images without git.
 
-The shell scripts use git when the image has it. When it does not,
-ensure_git.sh writes this file into the snapshot directory and every later
-script hands its work to it, so a task image never has to install git for
-Proximus. A submission is then a tar snapshot of the workspace, named by the
-sha256 of its content (64 hex characters, which the harness already accepts
-as a commit id). The command line contract matches the git scripts: the same
-env vars in (wd, commit, idx, winner, exclude_patterns), the same stdout
-lines and exit codes out.
+The shell scripts use git when the image has it at setup. When it does not,
+ensure_git.sh writes this file into the snapshot directory together with a
+``mode`` marker, and every later script hands its work to it for the rest of
+the run (even if the agent installs git meanwhile). A task image therefore
+never has to install git for Proximus.
+
+A submission is a manifest of the workspace's regular files and symlinks,
+named by the sha256 of that manifest (64 hex characters, which the harness
+already accepts as a commit id). File contents are stored once each under
+their own sha256 (``blobs/``), so repeated submissions only store what
+changed, and a stat cache skips re-reading files whose size, mtime, inode and
+mode are unchanged. The contract matches the git scripts: the same env vars
+in (wd, commit, idx, winner, exclude_patterns), the same stdout lines and
+exit codes out.
+
+Semantics that differ from the git path, on purpose:
+- Restore makes the kept part of the workspace exactly the submitted tree:
+  kept files that are not in the winner are removed (git checkout -f would
+  leave untracked files). Excluded paths are never touched.
+- Only regular files and symlinks are kept, like git. FIFOs, sockets and
+  device files are skipped. Empty directories are not recorded.
 
 Usage: python3 snapshot_store.py init|record|match|restore
-Runs as root. Standard library only, Python 3.8 or newer.
+Runs as root. Standard library only, Python 3.6 or newer.
 """
 
-import fnmatch
 import hashlib
+import json
 import os
+import re
+import shutil
+import stat
 import sys
-import tarfile
 
 STORE = os.path.dirname(os.path.abspath(__file__))
-OBJECTS = os.path.join(STORE, "objects")
+BLOBS = os.path.join(STORE, "blobs")
+TREES = os.path.join(STORE, "trees")
 REFS = os.path.join(STORE, "refs")
 EXCLUDES = os.path.join(STORE, "excludes")
+STATCACHE = os.path.join(STORE, "statcache.json")
 SUBJECT = "Proximus submission snapshot"
 # Harness runtime state and any repository metadata, never the agent's work
 # (the git path keeps .timer in .git/info/exclude and git never tracks .git).
-ALWAYS_EXCLUDED = ("/.timer/", ".git/")
+ALWAYS_EXCLUDED = ["/.timer/", ".git/"]
+CHUNK = 1 << 20
 
 
 def fail(message, code):
@@ -38,101 +56,200 @@ def workdir():
     wd = os.environ.get("wd", "")
     if not wd or not os.path.isdir(wd):
         fail("workspace directory missing", 3)
-    return wd
+    return os.path.realpath(wd)
+
+
+def atomic_write(path, data):
+    tmp = path + ".part"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- excludes
+
+
+def compile_pattern(pattern):
+    """gitwildmatch subset: '#' comments, '!' negation is not supported (such
+    lines are ignored), a trailing '/' matches directories only, a slash
+    before the end anchors the pattern at the root, '*' and '?' stay within
+    one path component and '**' crosses components. Returns (regex,
+    dir_only) or None."""
+    pattern = pattern.strip()
+    if not pattern or pattern.startswith("#") or pattern.startswith("!"):
+        return None
+    dir_only = pattern.endswith("/")
+    p = pattern.rstrip("/")
+    anchored = "/" in p
+    p = p.lstrip("/")
+    if not p:
+        return None
+    out = []
+    i = 0
+    while i < len(p):
+        if p.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif p.startswith("/**", i) and i + 3 == len(p):
+            out.append("/.*")
+            i += 3
+        elif p.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif p[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif p[i] == "?":
+            out.append("[^/]")
+            i += 1
+        elif p[i] == "[":
+            j = p.find("]", i + 1)
+            if j == -1:
+                out.append(re.escape(p[i]))
+                i += 1
+            else:
+                body = p[i + 1 : j].replace("\\", "\\\\")
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                out.append("[" + body + "]")
+                i = j + 1
+        else:
+            out.append(re.escape(p[i]))
+            i += 1
+    body = "".join(out)
+    prefix = "" if anchored else "(?:.*/)?"
+    return re.compile("^" + prefix + body + "$"), dir_only
 
 
 def load_patterns():
-    patterns = list(ALWAYS_EXCLUDED)
+    lines = list(ALWAYS_EXCLUDED)
     if os.path.exists(EXCLUDES):
         with open(EXCLUDES) as f:
-            patterns += [p.strip() for p in f if p.strip()]
-    return patterns
+            lines += f.read().splitlines()
+    return [c for c in (compile_pattern(p) for p in lines) if c]
 
 
 def excluded(rel, is_dir, patterns):
-    """A close reading of gitwildmatch, enough for task artifact excludes:
-    a pattern with a slash before its end is anchored at the workspace root,
-    otherwise it matches any path component; a trailing slash matches
-    directories only; '*' and '**' match within the anchored path."""
-    name = rel.rsplit("/", 1)[-1]
-    for pattern in patterns:
-        if pattern.startswith("#"):
+    for regex, dir_only in patterns:
+        if dir_only and not is_dir:
             continue
-        dir_only = pattern.endswith("/")
-        p = pattern.rstrip("/")
-        if not p or (dir_only and not is_dir):
-            continue
-        if "/" in p:
-            if fnmatch.fnmatchcase(rel, p.lstrip("/")):
-                return True
-        elif fnmatch.fnmatchcase(name, p):
+        if regex.match(rel):
             return True
     return False
 
 
-def entries(wd, patterns):
-    """Sorted (relative path, absolute path) of every file and symlink the
-    snapshot keeps. Excluded directories are not entered."""
+# ---------------------------------------------------------------- snapshot
+
+
+def walk(wd, patterns):
+    """Sorted (rel, absolute, lstat) of every kept regular file and symlink.
+    Excluded directories are not entered and symlinks are never followed."""
     out = []
     for root, dirs, files in os.walk(wd):
         base = os.path.relpath(root, wd)
         base = "" if base == "." else base + "/"
         kept = []
-        for d in sorted(dirs):
-            full = os.path.join(root, d)
-            if os.path.islink(full):
-                if not excluded(base + d, False, patterns):
-                    out.append((base + d, full))
-            elif not excluded(base + d, True, patterns):
-                kept.append(d)
+        for name in sorted(dirs) + sorted(files):
+            full = os.path.join(root, name)
+            rel = base + name
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if not excluded(rel, True, patterns):
+                    kept.append(name)
+            elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                if not excluded(rel, False, patterns):
+                    out.append((rel, full, st))
         dirs[:] = kept
-        for f in files:
-            if not excluded(base + f, False, patterns):
-                out.append((base + f, os.path.join(root, f)))
-    out.sort()
+    out.sort(key=lambda e: e[0])
     return out
 
 
-def tree_hash(items):
-    """sha256 over paths, link targets, exec bits and file bytes: equal
-    trees give equal ids, like a git tree id."""
+def store_blob(full):
+    """Copy a file into blobs/ while hashing it (one read); returns sha256."""
     h = hashlib.sha256()
-    for rel, full in items:
-        h.update(rel.encode("utf-8", "surrogateescape") + b"\0")
-        if os.path.islink(full):
-            h.update(b"L" + os.readlink(full).encode("utf-8", "surrogateescape"))
+    tmp = os.path.join(BLOBS, ".incoming-%d" % os.getpid())
+    with open(full, "rb") as src, open(tmp, "wb") as dst:
+        for chunk in iter(lambda: src.read(CHUNK), b""):
+            h.update(chunk)
+            dst.write(chunk)
+    digest = h.hexdigest()
+    dest = os.path.join(BLOBS, digest)
+    if os.path.exists(dest):
+        os.unlink(tmp)
+    else:
+        os.replace(tmp, dest)
+    return digest
+
+
+def load_statcache():
+    try:
+        with open(STATCACHE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def snapshot(wd):
+    """Store the live tree; returns (tree id, newly stored?)."""
+    patterns = load_patterns()
+    cache = load_statcache()
+    new_cache = {}
+    entries = []
+    for rel, full, st in walk(wd, patterns):
+        if stat.S_ISLNK(st.st_mode):
+            entries.append([rel, "link", 0, os.readlink(full)])
+            continue
+        key = [st.st_size, st.st_mtime_ns, st.st_ino, st.st_mode]
+        hit = cache.get(rel)
+        if hit and hit[:4] == key and os.path.exists(os.path.join(BLOBS, hit[4])):
+            digest = hit[4]
         else:
-            h.update(b"X" if os.stat(full).st_mode & 0o111 else b"F")
-            with open(full, "rb") as f:
-                for chunk in iter(lambda: f.read(1 << 20), b""):
-                    h.update(chunk)
-        h.update(b"\0")
-    return h.hexdigest()
+            try:
+                digest = store_blob(full)
+            except OSError:
+                continue  # unreadable or vanished mid-walk: git would skip it too
+        new_cache[rel] = key + [digest]
+        entries.append([rel, "file", stat.S_IMODE(st.st_mode), digest])
+    manifest = json.dumps(entries, separators=(",", ":"), sort_keys=True).encode(
+        "utf-8", "surrogateescape"
+    )
+    tree = hashlib.sha256(manifest).hexdigest()
+    path = os.path.join(TREES, tree)
+    made = not os.path.exists(path)
+    if made:
+        atomic_write(path, manifest)
+    atomic_write(STATCACHE, json.dumps(new_cache).encode("utf-8", "surrogateescape"))
+    return tree, made
 
 
-def write_tar(items, path):
-    tmp = path + ".part"
-    with tarfile.open(tmp, "w") as tar:
-        for rel, full in items:
-            tar.add(full, arcname=rel, recursive=False)
-    os.replace(tmp, path)
+def resolve(ref):
+    """A full tree id, or a unique prefix of one (like a short git hash)."""
+    ref = ref.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{4,64}", ref) or not os.path.isdir(TREES):
+        return None
+    if os.path.exists(os.path.join(TREES, ref)):
+        return ref
+    hits = [n for n in os.listdir(TREES) if n.startswith(ref)]
+    return hits[0] if len(hits) == 1 else None
 
 
 def is_live_ref(commit):
-    return commit in ("", "HEAD", "head")
+    return commit.strip() in ("", "HEAD", "head")
 
 
-def owner_of(path):
-    st = os.stat(path)
-    return st.st_uid, st.st_gid
+# ---------------------------------------------------------------- commands
 
 
 def cmd_init():
-    for d in (STORE, OBJECTS, REFS):
+    for d in (STORE, BLOBS, TREES, REFS):
         os.makedirs(d, exist_ok=True)
     os.chmod(STORE, 0o700)
-    with open(EXCLUDES, "w") as f:
-        f.write(os.environ.get("exclude_patterns", "").strip() + "\n")
+    patterns = os.environ.get("exclude_patterns", "").strip()
+    atomic_write(EXCLUDES, (patterns + "\n").encode())
+    atomic_write(os.path.join(STORE, "mode"), b"snapshot\n")
     workdir()
     print("initialized")
 
@@ -143,39 +260,25 @@ def cmd_record():
     idx = os.environ.get("idx", "")
     made = False
     if is_live_ref(commit):
-        items = entries(wd, load_patterns())
-        full = tree_hash(items)
-        obj = os.path.join(OBJECTS, full + ".tar")
-        if not os.path.exists(obj):
-            try:
-                write_tar(items, obj)
-            except OSError as e:
-                fail(f"could not snapshot the current workspace: {e}", 5)
-            made = True
+        try:
+            full, made = snapshot(wd)
+        except OSError as e:
+            fail("could not snapshot the current workspace: %s" % e, 5)
     else:
-        full = commit.strip().lower()
-        if len(full) < 64 and os.path.isdir(OBJECTS):
-            # A unique prefix, the way git accepts a short hash.
-            hits = [
-                n[:-4]
-                for n in os.listdir(OBJECTS)
-                if n.endswith(".tar") and n.startswith(full)
-            ]
-            full = hits[0] if len(hits) == 1 else full
-        if not os.path.exists(os.path.join(OBJECTS, full + ".tar")):
+        full = resolve(commit)
+        if full is None:
             fail(
-                f"'{commit}' is not a commit in the workspace repository. "
-                "Pass a valid commit hash, or omit commit to snapshot "
-                "the current workspace.",
+                "'%s' is not a commit in the workspace repository. Pass a valid "
+                "commit hash, or omit commit to snapshot the current workspace."
+                % commit,
                 6,
             )
     try:
-        with open(os.path.join(REFS, str(int(idx))), "w") as f:
-            f.write(full + "\n")
+        atomic_write(os.path.join(REFS, str(int(idx))), (full + "\n").encode())
     except (OSError, ValueError):
-        fail(f"could not pin submission {idx}", 5)
-    print(f"subject={SUBJECT}")
-    print(f"hash={full}")
+        fail("could not pin submission %s" % idx, 5)
+    print("subject=" + SUBJECT)
+    print("hash=" + full)
     if made:
         print("committed=1")
 
@@ -184,51 +287,109 @@ def cmd_match():
     wd = workdir()
     winner = os.environ.get("winner", "")
     commit = os.environ.get("commit", "")
-    if not os.path.exists(os.path.join(OBJECTS, winner + ".tar")):
+    if resolve(winner) != winner:
         sys.exit(1)
     if is_live_ref(commit):
-        current = tree_hash(entries(wd, load_patterns()))
+        current, _ = snapshot(wd)
         if current != winner:
             sys.exit(1)
-    elif commit.strip().lower() != winner:
+    elif resolve(commit) != winner:
         sys.exit(1)
     print("matched")
 
 
+def safe_rel(rel):
+    parts = rel.split("/")
+    return (
+        bool(rel)
+        and not rel.startswith("/")
+        and all(p not in ("", ".", "..") for p in parts)
+    )
+
+
+def chown(path, owner):
+    if os.geteuid() == 0:
+        try:
+            os.lchown(path, *owner)
+        except OSError:
+            pass
+
+
+def make_parents(wd, rel, owner):
+    """Create the parent directories of rel as real directories, replacing a
+    file or symlink in the way, and give new ones the workspace owner."""
+    cur = wd
+    for part in rel.split("/")[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur) or (os.path.exists(cur) and not os.path.isdir(cur)):
+            os.unlink(cur)
+        if not os.path.exists(cur):
+            os.mkdir(cur)
+            chown(cur, owner)
+
+
+def remove_path(path):
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+    else:
+        shutil.rmtree(path)
+
+
+def prune_empty_dirs(wd, dirs):
+    """Remove directories left empty by the restore, deepest first."""
+    for d in sorted(dirs, key=lambda p: -p.count("/")):
+        while d:
+            full = os.path.join(wd, d)
+            if os.path.islink(full) or not os.path.isdir(full):
+                break
+            try:
+                os.rmdir(full)  # only succeeds when empty
+            except OSError:
+                break
+            d = d.rsplit("/", 1)[0] if "/" in d else ""
+
+
 def cmd_restore():
-    """Make the workspace hold the winning snapshot. As with git checkout -f,
-    excluded paths are left alone. Kept files that are not in the winner are
-    removed, so the graded tree is exactly the submitted one. The pre-restore
-    state is saved first as end-state.tar."""
+    """Make the kept part of the workspace exactly the winning tree. Every
+    write goes through validated relative paths whose parents are real
+    directories, so nothing is written outside the workspace. The
+    pre-restore state is recorded first as the tree named in end-state."""
     wd = workdir()
-    winner = os.environ.get("winner", "")
-    obj = os.path.join(OBJECTS, winner + ".tar")
-    if not os.path.exists(obj):
+    winner = resolve(os.environ.get("winner", ""))
+    if winner is None:
         fail("checkout failed: unknown snapshot", 4)
-    patterns = load_patterns()
-    current = entries(wd, patterns)
+    with open(os.path.join(TREES, winner), "rb") as f:
+        entries = json.loads(f.read().decode("utf-8", "surrogateescape"))
+    if not all(safe_rel(e[0]) for e in entries):
+        fail("checkout failed: snapshot holds an unsafe path", 4)
     try:
-        write_tar(current, os.path.join(STORE, "end-state.tar"))
+        end_state, _ = snapshot(wd)
+        atomic_write(os.path.join(STORE, "end-state"), (end_state + "\n").encode())
     except OSError:
         pass
-    with tarfile.open(obj) as tar:
-        members = tar.getmembers()
-        keep = {m.name for m in members}
-        for rel, full in current:
-            if rel not in keep:
-                os.unlink(full)
-        uid, gid = owner_of(wd)
-        for m in members:
-            target = os.path.join(wd, m.name)
-            if os.path.islink(target) or (
-                os.path.exists(target) and not os.path.isdir(target)
-            ):
-                os.unlink(target)
-            m.uid, m.gid, m.uname, m.gname = uid, gid, "", ""
-        try:
-            tar.extractall(wd, members=members, filter="tar")
-        except TypeError:  # Python without extraction filters
-            tar.extractall(wd, members=members)
+    st = os.stat(wd)
+    owner = (st.st_uid, st.st_gid)
+    wanted = {e[0] for e in entries}
+    touched = set()
+    for rel, _full, _st in walk(wd, load_patterns()):
+        if rel not in wanted:
+            os.unlink(os.path.join(wd, rel))
+            if "/" in rel:
+                touched.add(rel.rsplit("/", 1)[0])
+    for rel, kind, mode, value in entries:
+        make_parents(wd, rel, owner)
+        target = os.path.join(wd, rel)
+        if os.path.lexists(target):
+            remove_path(target)
+        if kind == "link":
+            os.symlink(value, target)
+        else:
+            tmp = target + ".proximus-restore"
+            shutil.copyfile(os.path.join(BLOBS, value), tmp)
+            os.chmod(tmp, mode)
+            os.replace(tmp, target)
+        chown(target, owner)
+    prune_empty_dirs(wd, touched)
     print("restored")
 
 

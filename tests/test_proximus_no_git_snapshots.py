@@ -132,7 +132,7 @@ async def test_restore_puts_back_exactly_the_winner(tmp_path):
     assert not (repo / "method" / "stray.py").exists()
     # Excluded paths are neither snapshotted nor touched by the restore.
     assert (repo / "cache" / "big.bin").read_text() == "newer checkpoint\n"
-    assert (tmp_path / "snapshots" / "end-state.tar").is_file()
+    assert (tmp_path / "snapshots" / "end-state").is_file()
 
 
 async def test_excluded_paths_do_not_change_the_hash(tmp_path):
@@ -145,3 +145,119 @@ async def test_excluded_paths_do_not_change_the_hash(tmp_path):
     (repo / ".timer").mkdir()
     (repo / ".timer" / "left").write_text("100\n")
     assert await subs.matches_winner("", first.hash) is True
+
+
+def set_path(subs: Submissions, path: str) -> None:
+    subs._environment._base_env["PATH"] = path  # type: ignore[attr-defined]
+
+
+async def test_restore_handles_directory_file_and_symlink_swaps(tmp_path):
+    repo, subs = make_store(tmp_path, "git")
+    (repo / "foo").write_text("a file\n")
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "mod.py").write_text("x = 1\n")
+    (repo / "method" / "run.py").chmod(0o755)
+    await subs.ensure_git()
+    good = await subs.submit("")
+    # foo becomes a directory, pkg becomes a symlink, run.py loses +x.
+    (repo / "foo").unlink()
+    (repo / "foo").mkdir()
+    (repo / "foo" / "inner.txt").write_text("later\n")
+    shutil.rmtree(repo / "pkg")
+    (repo / "elsewhere").mkdir()
+    (repo / "pkg").symlink_to(repo / "elsewhere")
+    (repo / "method" / "run.py").chmod(0o644)
+    await subs.submit("")
+    subs._submissions = [r for r in subs._submissions if r["hash"] == good.hash]
+    assert await subs.restore_winner() is True
+    assert (repo / "foo").read_text() == "a file\n"
+    assert (repo / "pkg").is_dir() and not (repo / "pkg").is_symlink()
+    assert (repo / "pkg" / "mod.py").read_text() == "x = 1\n"
+    assert os.access(repo / "method" / "run.py", os.X_OK)
+    # Empty directories are not tracked (as in git), so it stays, empty.
+    assert not any((repo / "elsewhere").iterdir())
+    assert await subs.matches_winner("", good.hash) is True
+
+
+async def test_fifos_and_sockets_are_skipped(tmp_path):
+    import socket
+
+    repo, subs = make_store(tmp_path, "git")
+    await subs.ensure_git()
+    first = await subs.submit("")
+    os.mkfifo(repo / "pipe")
+    sock = socket.socket(socket.AF_UNIX)
+    sock.bind(str(repo / "s.sock"))
+    try:
+        assert await subs.matches_winner("", first.hash) is True
+        again = await subs.submit("")
+        assert again.hash == first.hash
+    finally:
+        sock.close()
+
+
+async def test_gitwildmatch_patterns(tmp_path):
+    repo, subs = make_store(
+        tmp_path, "git", excludes=["**/node_modules", "data/*.bin", "/top.log"]
+    )
+    await subs.ensure_git()
+    first = await subs.submit("")
+    (repo / "node_modules").mkdir()
+    (repo / "node_modules" / "x.js").write_text("1\n")
+    (repo / "data").mkdir()
+    (repo / "data" / "a.bin").write_text("1\n")
+    (repo / "top.log").write_text("1\n")
+    assert await subs.matches_winner("", first.hash) is True
+    # '*' stops at '/', and an anchored pattern does not match deeper paths.
+    (repo / "data" / "sub").mkdir()
+    (repo / "data" / "sub" / "b.bin").write_text("1\n")
+    assert await subs.matches_winner("", first.hash) is False
+    (repo / "data" / "sub" / "b.bin").unlink()
+    (repo / "method" / "top.log").write_text("1\n")
+    assert await subs.matches_winner("", first.hash) is False
+
+
+async def test_file_boundaries_change_the_hash(tmp_path):
+    repo, subs = make_store(tmp_path, "git")
+    (repo / "method" / "run.py").unlink()
+    (repo / "a").write_text("xy")
+    await subs.ensure_git()
+    one = await subs.submit("")
+    (repo / "a").write_text("x")
+    (repo / "b").write_text("y")
+    two = await subs.submit("")
+    assert one.hash != two.hash
+
+
+async def test_mode_is_fixed_at_setup_even_if_git_appears(tmp_path):
+    if shutil.which("git") is None:
+        pytest.skip("requires git on PATH")
+    repo, subs = make_store(tmp_path, "git")
+    await subs.ensure_git()
+    set_path(subs, os.environ["PATH"])  # the agent installs git mid-run
+    first = await subs.submit("")
+    assert len(first.hash) == 64 and not (repo / ".git").exists()
+    (repo / "method" / "run.py").write_text("print('v2')\n")
+    assert await subs.restore_winner() is True
+    assert (repo / "method" / "run.py").read_text() == "print('v1')\n"
+
+
+async def test_deleted_store_fails_with_a_clear_message(tmp_path):
+    _, subs = make_store(tmp_path, "git")
+    await subs.ensure_git()
+    shutil.rmtree(tmp_path / "snapshots")
+    with pytest.raises(SubmissionError, match="snapshot store"):
+        await subs.submit("")
+
+
+async def test_repeat_submissions_store_each_file_once(tmp_path):
+    repo, subs = make_store(tmp_path, "git")
+    (repo / "data.bin").write_bytes(os.urandom(1 << 20))
+    await subs.ensure_git()
+    await subs.submit("")
+    for i in range(3):
+        (repo / "method" / "run.py").write_text(f"print({i})\n")
+        await subs.submit("")
+    blobs = tmp_path / "snapshots" / "blobs"
+    sizes = sorted(p.stat().st_size for p in blobs.iterdir())
+    assert sizes.count(1 << 20) == 1
