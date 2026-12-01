@@ -11,6 +11,12 @@
 # stdout contract (parsed by submissions.py): `subject=<s>` then `hash=<sha>`,
 # plus `committed=1` when the harness itself made the commit.
 cd "$wd" || { echo "workspace directory missing" >&2; exit 3; }
+# No git at setup: the harness passes submission_mode=snapshot and the
+# store's source for the whole run (see snapshot_store.py). The source comes
+# from the harness on every call, never from the sandbox's disk.
+if [ "${submission_mode:-}" = snapshot ]; then
+    exec python3 -I -c "$snapshot_helper" record
+fi
 command -v git >/dev/null 2>&1 || {
     echo "git is not installed in the task image" >&2
     exit 7
