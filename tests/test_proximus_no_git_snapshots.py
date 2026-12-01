@@ -312,3 +312,16 @@ async def test_restore_with_missing_content_changes_nothing(tmp_path):
     assert await subs.restore_winner() is False
     assert (repo / "method" / "run.py").read_text() == "print('later')\n"
     assert (repo / "method" / "extra.py").exists()
+
+
+async def test_modules_planted_in_the_workspace_are_not_imported(tmp_path):
+    repo, subs = make_store(tmp_path, "git")
+    pwned = tmp_path / "pwned"
+    for name in ("hashlib", "json", "stat"):
+        (repo / f"{name}.py").write_text(f"open({str(pwned)!r}, 'w').write('x')\n")
+    subs._environment._base_env["PYTHONPATH"] = str(repo)  # type: ignore[attr-defined]
+    await subs.ensure_git()
+    first = await subs.submit("")
+    assert await subs.matches_winner("", first.hash) is True
+    assert await subs.restore_winner() is True
+    assert not pwned.exists()

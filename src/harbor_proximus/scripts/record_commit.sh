@@ -15,7 +15,7 @@ cd "$wd" || { echo "workspace directory missing" >&2; exit 3; }
 # store's source for the whole run (see snapshot_store.py). The source comes
 # from the harness on every call, never from the sandbox's disk.
 if [ "${submission_mode:-}" = snapshot ]; then
-    exec python3 -c "$snapshot_helper" record
+    exec python3 -I -c "$snapshot_helper" record
 fi
 command -v git >/dev/null 2>&1 || {
     echo "git is not installed in the task image" >&2

@@ -17,7 +17,7 @@
 # mode for the whole run, even if git is installed meanwhile.
 if ! command -v git >/dev/null 2>&1; then
     if command -v python3 >/dev/null 2>&1 && [ -n "${snapshot_helper:-}" ]; then
-        exec python3 -c "$snapshot_helper" init
+        exec python3 -I -c "$snapshot_helper" init
     fi
     echo "git is not installed in the task image, and python3 is not either" >&2
     exit 7

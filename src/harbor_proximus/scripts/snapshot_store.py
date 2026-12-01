@@ -3,7 +3,7 @@
 The shell scripts use git when the image has it at setup. When it does not,
 ensure_git.sh runs this program's ``init`` and the harness remembers that
 choice: every later script is called with ``submission_mode=snapshot`` and
-this source in ``snapshot_helper``, and runs it with ``python3 -c``. Nothing
+this source in ``snapshot_helper``, and runs it with ``python3 -I -c`` (isolated: the workspace and PYTHON* variables never reach the import path). Nothing
 is ever executed from the sandbox's disk, so the agent cannot plant code
 that runs as root, and installing git mid-run does not switch paths. A task
 image therefore never has to install git for Proximus.
@@ -29,7 +29,7 @@ Semantics that differ from the git path, on purpose:
 - Only regular files and symlinks are kept, like git. FIFOs, sockets and
   device files are skipped. Empty directories are not recorded.
 
-Usage: python3 -c "$snapshot_helper" init|record|match|restore
+Usage: python3 -I -c "$snapshot_helper" init|record|match|restore
 Runs as root. Standard library only, Python 3.6 or newer.
 """
 
