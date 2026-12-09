@@ -17,11 +17,15 @@ import litellm
 import tenacity
 from harbor.llms.base import ContextLengthExceededError, OutputLengthExceededError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.llms.openai.chat.gpt_5_transformation import OpenAIGPT5Config
 from litellm.types.utils import ModelResponse
 
 from harbor_proximus.compat import resolve_agent_connection
 from harbor_proximus.config import BUDGET_MARGIN_SEC, ProximusConfig
+
+try:  # litellm 1.112 renamed the module
+    from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
+except ImportError:
+    from litellm.llms.openai.chat.gpt_5_transformation import OpenAIGPT5Config
 
 _MODEL_REGISTRATION_LOCK = threading.Lock()
 
