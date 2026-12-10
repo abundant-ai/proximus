@@ -236,6 +236,29 @@ def is_responses_unknown_item_error(error: BaseException) -> bool:
     return "unknown items in responses api response" in _error_text(error)
 
 
+_CALL_SIGNATURE_RE = re.compile(
+    r"got an unexpected keyword argument"
+    r"|missing \d+ required (?:positional|keyword-only) arguments?"
+    r"|takes \d+ positional arguments? but \d+ (?:were|was) given"
+)
+
+
+def is_client_bug_error(error: BaseException) -> bool:
+    if _is_provider_transient(error):
+        return False
+    return _CALL_SIGNATURE_RE.search(_error_text(error)) is not None
+
+
+def _is_known_transient_bad_request(error: BaseException) -> bool:
+    if isinstance(error, litellm.exceptions.ContentPolicyViolationError):
+        return True
+    if not isinstance(error, litellm.exceptions.BadRequestError):
+        return False
+    return is_transient_image_account_error(error) or any(
+        marker in str(error) for marker in ("RESOURCE_EXHAUSTED", "Quota exceeded")
+    )
+
+
 def _is_retryable(error: BaseException) -> bool:
     """ContentPolicyViolationError is retryable despite subclassing
     BadRequestError: OpenAI's `invalid_prompt` fires nondeterministically
@@ -249,18 +272,10 @@ def _is_retryable(error: BaseException) -> bool:
         # CancelledError") until the SIGKILL, skipping auto-submission and
         # the end-of-run restore.
         return False
-    if isinstance(error, litellm.exceptions.ContentPolicyViolationError):
-        return True
-    if isinstance(
-        error, litellm.exceptions.BadRequestError
-    ) and is_transient_image_account_error(error):
+    if _is_known_transient_bad_request(error):
         # Moonshot's image-preparation service can temporarily suspend an
         # otherwise-working account and then recover; litellm maps its
         # nested 403 to a fatal BadRequestError.
-        return True
-    if isinstance(error, litellm.exceptions.BadRequestError) and any(
-        marker in str(error) for marker in ("RESOURCE_EXHAUSTED", "Quota exceeded")
-    ):
         # litellm 1.97 mismaps Google 429 quota errors to BadRequestError:
         # the response's retryDelay (e.g. "14.403979925s") contains "403" and
         # litellm's `elif "403" in error_str` fires before its quota branch.
@@ -273,6 +288,8 @@ def _is_retryable(error: BaseException) -> bool:
         # re-raises unmapped (the token-plan 413 arrived as AnthropicError).
         return False
     if isinstance(error, ProviderRetryBudgetError):
+        return False
+    if is_client_bug_error(error):
         return False
     if is_responses_unknown_item_error(error):
         # Same response, same missing message/tool
@@ -356,11 +373,8 @@ def _install_litellm_reasoning_only_patch() -> None:
     if getattr(orig, "_proximus_reasoning_only", False):
         return
 
-    def wrapped(
-        output_items: list[Any],
-        handle_raw_dict_callback: Callable | None = None,
-    ) -> list[Any]:
-        choices = orig(output_items, handle_raw_dict_callback=handle_raw_dict_callback)
+    def wrapped(output_items: list[Any], *args: Any, **kwargs: Any) -> list[Any]:
+        choices = orig(output_items, *args, **kwargs)
         if choices:
             return choices
         items = list(output_items or [])
@@ -397,9 +411,66 @@ CACHE_CONTROL: dict[str, Any] = {"type": "ephemeral", "ttl": "1h"}
 # provider outage, leaving runs falsely looking healthy.
 LLM_RETRIES = 12
 LLM_RETRY_MAX_WAIT_SEC = 300.0
+MAX_IDENTICAL_FAILURES = 5
+_TRANSIENT_TYPES = (
+    litellm.exceptions.RateLimitError,
+    litellm.exceptions.Timeout,
+    litellm.exceptions.ServiceUnavailableError,
+    litellm.exceptions.InternalServerError,
+    litellm.exceptions.BadGatewayError,
+)
+_NETWORK_RE = re.compile(
+    r"connection (?:refused|reset|aborted|closed|error)|timed out|timeout"
+    r"|name resolution|name or service not known|server disconnected"
+    r"|remote end closed|eof occurred|ssl|network is unreachable"
+)
+_VOLATILE_RE = re.compile(r"[\w-]*\d[\w-]*")
 # Per request timeout: 30 mins
 LLM_TIMEOUT_SEC = 1800.0
 _SECRET_TOKEN_RE = re.compile(r"\b(?:ak|sk)-[A-Za-z0-9_-]+\b")
+
+
+def _is_provider_transient(error: BaseException) -> bool:
+    if isinstance(error, _TRANSIENT_TYPES) or _is_known_transient_bad_request(error):
+        return True
+    if isinstance(error, litellm.exceptions.APIConnectionError):
+        return False
+    status = getattr(error, "status_code", None)
+    return isinstance(status, int) and (status == 429 or status >= 500)
+
+
+def _is_transient_outage(error: BaseException) -> bool:
+    if _is_provider_transient(error):
+        return True
+    if is_client_bug_error(error):
+        return False
+    if isinstance(error, litellm.exceptions.APIConnectionError):
+        return True
+    return bool(_NETWORK_RE.search(_error_text(error)))
+
+
+def _failure_fingerprint(error: BaseException) -> str:
+    return f"{type(error).__qualname__}:{_VOLATILE_RE.sub('#', _error_text(error))}"
+
+
+class _StopOnRepeatedFailure(tenacity.stop.stop_base):
+    def __init__(self, limit: int = MAX_IDENTICAL_FAILURES):
+        self._limit = limit
+        self._last: str | None = None
+        self._count = 0
+        self.tripped = False
+
+    @override
+    def __call__(self, retry_state: tenacity.RetryCallState) -> bool:
+        error = retry_state.outcome.exception() if retry_state.outcome else None
+        if error is None or _is_transient_outage(error):
+            self._last, self._count = None, 0
+            return False
+        fingerprint = _failure_fingerprint(error)
+        self._count = self._count + 1 if fingerprint == self._last else 1
+        self._last = fingerprint
+        self.tripped = self._count >= self._limit
+        return self.tripped
 
 
 class _WaitCappedByBudget(tenacity.wait.wait_base):
@@ -770,8 +841,10 @@ class LLM:
         messages: list[Message],
         tools: list[dict[str, Any]] | None,
     ) -> ParsedResponse:
+        repeated = _StopOnRepeatedFailure()
         stops: list[tenacity.stop.stop_base] = [
-            _StopWhenBudgetSpent(self._remaining_sec)
+            _StopWhenBudgetSpent(self._remaining_sec),
+            repeated,
         ]
         if self._remaining_sec() is None:
             stops.append(tenacity.stop_after_attempt(LLM_RETRIES))
@@ -803,6 +876,10 @@ class LLM:
         except BaseException as error:
             if isinstance(error, Exception):
                 self._provider_health.failed(error)
+            if repeated.tripped:
+                raise ProviderRetryBudgetError(
+                    f"The same provider error repeated {MAX_IDENTICAL_FAILURES} times"
+                ) from error
             raise
         self._provider_health.success()
         return self._parse_response(response)

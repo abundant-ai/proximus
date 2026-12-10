@@ -625,3 +625,212 @@ def test_cancellation_is_never_retried():
     assert _is_retryable(asyncio.CancelledError()) is False
     assert _is_retryable(GeneratorExit()) is False
     assert _is_retryable(KeyboardInterrupt()) is False
+
+
+def test_reasoning_only_patch_forwards_arguments_it_does_not_know(monkeypatch):
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler as Handler,
+    )
+
+    import harbor_proximus.llm as llm_mod
+
+    seen: dict = {}
+
+    def newer_litellm(output_items, handle_raw_dict_callback=None, **kwargs):
+        seen.update(kwargs, callback=handle_raw_dict_callback)
+        return ["choice"]
+
+    monkeypatch.setattr(
+        Handler, "_convert_response_output_to_choices", staticmethod(newer_litellm)
+    )
+    llm_mod._install_litellm_reasoning_only_patch()
+    callback = object()
+    out = Handler._convert_response_output_to_choices(
+        [], handle_raw_dict_callback=callback, structured_output=True, completed=True
+    )
+    assert out == ["choice"]
+    assert seen == {"structured_output": True, "completed": True, "callback": callback}
+
+
+def test_client_bug_errors_are_not_retried():
+    from litellm.exceptions import APIConnectionError as LiteLLMAPIConnectionError
+
+    from harbor_proximus.llm import _is_retryable, is_client_bug_error
+
+    wrapped_type_error = LiteLLMAPIConnectionError(
+        "APIConnectionError: OpenAIException - _install_litellm_reasoning_only_patch."
+        "<locals>.wrapped() got an unexpected keyword argument 'structured_output'",
+        "openai",
+        "gpt-6.2-astra",
+    )
+    assert is_client_bug_error(wrapped_type_error) is True
+    assert _is_retryable(wrapped_type_error) is False
+
+    timeout_kwarg = LiteLLMAPIConnectionError(
+        "wrapped() got an unexpected keyword argument 'timeout'", "openai", "m"
+    )
+    assert is_client_bug_error(timeout_kwarg) is True
+
+    bad_body = LiteLLMAPIConnectionError(
+        "'NoneType' object has no attribute 'get'", "openai", "m"
+    )
+    bad_body.__cause__ = AttributeError("'NoneType' object has no attribute 'get'")
+    assert is_client_bug_error(bad_body) is False
+    assert _is_retryable(bad_body) is True
+
+    from litellm.exceptions import InternalServerError
+
+    gateway_500 = InternalServerError(
+        "proxy error: got an unexpected keyword argument 'x'", "openai", "m"
+    )
+    assert is_client_bug_error(gateway_500) is False
+    assert _is_retryable(gateway_500) is True
+
+    network = LiteLLMAPIConnectionError("connection reset by peer", "openai", "m")
+    assert is_client_bug_error(network) is False
+    assert _is_retryable(network) is True
+
+
+def _budgeted_llm(calls: dict, stop_after: int = 50) -> LLM:
+    return LLM(
+        "openai/gpt-5.4",
+        ProximusConfig(time_budget_sec=600),
+        remaining_sec=lambda: 0.0 if calls["n"] >= stop_after else 500.0,
+        logger=logging.getLogger("t"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_bug_fails_on_the_first_attempt_of_a_budgeted_run(monkeypatch):
+    import litellm as _litellm
+
+    calls = {"n": 0}
+
+    async def broken_client(**kwargs):
+        calls["n"] += 1
+        raise _litellm.exceptions.APIConnectionError(
+            "wrapped() got an unexpected keyword argument 'structured_output'",
+            "openai",
+            "m",
+        )
+
+    monkeypatch.setattr(_litellm, "acompletion", broken_client)
+    monkeypatch.setattr("tenacity.wait_random_exponential", lambda **_: 0)
+    with pytest.raises(_litellm.exceptions.APIConnectionError):
+        await _budgeted_llm(calls).query([], tools=None)
+    assert calls["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_the_same_error_five_times_ends_a_budgeted_run(monkeypatch):
+    import litellm as _litellm
+
+    from harbor_proximus.llm import MAX_IDENTICAL_FAILURES, ProviderRetryBudgetError
+
+    calls = {"n": 0}
+
+    async def deterministic(**kwargs):
+        calls["n"] += 1
+        raise RuntimeError(
+            f"upstream rejected request req_{calls['n']:x}f3a9bcd{calls['n']}"
+        )
+
+    monkeypatch.setattr(_litellm, "acompletion", deterministic)
+    monkeypatch.setattr("tenacity.wait_random_exponential", lambda **_: 0)
+    with pytest.raises(ProviderRetryBudgetError) as raised:
+        await _budgeted_llm(calls).query([], tools=None)
+    assert isinstance(raised.value.__cause__, RuntimeError)
+    assert MAX_IDENTICAL_FAILURES == 5
+    assert calls["n"] == 5
+
+
+@pytest.mark.asyncio
+async def test_different_errors_do_not_count_as_repeats(monkeypatch):
+    import litellm as _litellm
+
+    calls = {"n": 0}
+
+    async def flaky(**kwargs):
+        calls["n"] += 1
+        raise RuntimeError("first kind" if calls["n"] % 2 else "second kind")
+
+    monkeypatch.setattr(_litellm, "acompletion", flaky)
+    monkeypatch.setattr("tenacity.wait_random_exponential", lambda **_: 0)
+    with pytest.raises(RuntimeError):
+        await _budgeted_llm(calls, stop_after=12).query([], tools=None)
+    assert calls["n"] == 12
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outage",
+    [
+        lambda: __import__("litellm").exceptions.RateLimitError(
+            "slow down", "openai", "m"
+        ),
+        lambda: __import__("litellm").exceptions.ServiceUnavailableError(
+            "503", "openai", "m"
+        ),
+        lambda: __import__("litellm").exceptions.APIConnectionError(
+            "Connection refused", "openai", "m"
+        ),
+        lambda: __import__("litellm").exceptions.APIConnectionError(
+            "All connection attempts failed", "openai", "m"
+        ),
+        lambda: __import__("litellm").exceptions.APIConnectionError(
+            "XaiException - ", "xai", "m"
+        ),
+        lambda: __import__("litellm").exceptions.BadRequestError(
+            "RESOURCE_EXHAUSTED: Quota exceeded, retryDelay 14.403979925s",
+            "gemini/gemini-test",
+            "vertex_ai",
+        ),
+        lambda: __import__("litellm").exceptions.ContentPolicyViolationError(
+            "Invalid prompt: flagged", "gpt-5.4", "openai"
+        ),
+    ],
+    ids=[
+        "rate-limit",
+        "unavailable",
+        "network",
+        "connect-failed",
+        "empty-connection-error",
+        "google-quota",
+        "content-policy",
+    ],
+)
+async def test_outages_still_retry_until_the_budget_ends(monkeypatch, outage):
+    import litellm as _litellm
+
+    calls = {"n": 0}
+
+    async def down(**kwargs):
+        calls["n"] += 1
+        raise outage()
+
+    monkeypatch.setattr(_litellm, "acompletion", down)
+    monkeypatch.setattr("tenacity.wait_random_exponential", lambda **_: 0)
+    with pytest.raises(Exception):
+        await _budgeted_llm(calls, stop_after=20).query([], tools=None)
+    assert calls["n"] == 20
+
+
+def test_reasoning_only_patch_accepts_the_installed_litellm_signature():
+    import inspect
+
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler as Handler,
+    )
+
+    import harbor_proximus.llm as llm_mod
+
+    llm_mod._install_litellm_reasoning_only_patch()
+    patched = Handler._convert_response_output_to_choices
+    original = inspect.getclosurevars(patched).nonlocals["orig"]
+    kwargs = {
+        name: param.default
+        for name, param in inspect.signature(original).parameters.items()
+        if name != "output_items" and param.default is not inspect.Parameter.empty
+    }
+    choices = patched([], **kwargs)
+    assert len(choices) == 1 and choices[0].message.content == ""
