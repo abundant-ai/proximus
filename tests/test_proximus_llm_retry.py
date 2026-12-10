@@ -666,9 +666,25 @@ def test_client_bug_errors_are_not_retried():
     assert is_client_bug_error(wrapped_type_error) is True
     assert _is_retryable(wrapped_type_error) is False
 
-    chained = LiteLLMAPIConnectionError("boom", "openai", "m")
-    chained.__cause__ = AttributeError("'NoneType' object has no attribute 'x'")
-    assert is_client_bug_error(chained) is True
+    timeout_kwarg = LiteLLMAPIConnectionError(
+        "wrapped() got an unexpected keyword argument 'timeout'", "openai", "m"
+    )
+    assert is_client_bug_error(timeout_kwarg) is True
+
+    bad_body = LiteLLMAPIConnectionError(
+        "'NoneType' object has no attribute 'get'", "openai", "m"
+    )
+    bad_body.__cause__ = AttributeError("'NoneType' object has no attribute 'get'")
+    assert is_client_bug_error(bad_body) is False
+    assert _is_retryable(bad_body) is True
+
+    from litellm.exceptions import InternalServerError
+
+    gateway_500 = InternalServerError(
+        "proxy error: got an unexpected keyword argument 'x'", "openai", "m"
+    )
+    assert is_client_bug_error(gateway_500) is False
+    assert _is_retryable(gateway_500) is True
 
     network = LiteLLMAPIConnectionError("connection reset by peer", "openai", "m")
     assert is_client_bug_error(network) is False
@@ -709,18 +725,21 @@ async def test_client_bug_fails_on_the_first_attempt_of_a_budgeted_run(monkeypat
 async def test_the_same_error_five_times_ends_a_budgeted_run(monkeypatch):
     import litellm as _litellm
 
-    from harbor_proximus.llm import MAX_IDENTICAL_FAILURES
+    from harbor_proximus.llm import MAX_IDENTICAL_FAILURES, ProviderRetryBudgetError
 
     calls = {"n": 0}
 
     async def deterministic(**kwargs):
         calls["n"] += 1
-        raise RuntimeError(f"upstream rejected request req_{calls['n']}")
+        raise RuntimeError(
+            f"upstream rejected request req_{calls['n']:x}f3a9bcd{calls['n']}"
+        )
 
     monkeypatch.setattr(_litellm, "acompletion", deterministic)
     monkeypatch.setattr("tenacity.wait_random_exponential", lambda **_: 0)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ProviderRetryBudgetError) as raised:
         await _budgeted_llm(calls).query([], tools=None)
+    assert isinstance(raised.value.__cause__, RuntimeError)
     assert MAX_IDENTICAL_FAILURES == 5
     assert calls["n"] == 5
 
@@ -755,8 +774,16 @@ async def test_different_errors_do_not_count_as_repeats(monkeypatch):
         lambda: __import__("litellm").exceptions.APIConnectionError(
             "Connection refused", "openai", "m"
         ),
+        lambda: __import__("litellm").exceptions.BadRequestError(
+            "RESOURCE_EXHAUSTED: Quota exceeded, retryDelay 14.403979925s",
+            "gemini/gemini-test",
+            "vertex_ai",
+        ),
+        lambda: __import__("litellm").exceptions.ContentPolicyViolationError(
+            "Invalid prompt: flagged", "gpt-5.4", "openai"
+        ),
     ],
-    ids=["rate-limit", "unavailable", "network"],
+    ids=["rate-limit", "unavailable", "network", "google-quota", "content-policy"],
 )
 async def test_outages_still_retry_until_the_budget_ends(monkeypatch, outage):
     import litellm as _litellm
