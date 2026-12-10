@@ -627,15 +627,6 @@ def test_cancellation_is_never_retried():
     assert _is_retryable(KeyboardInterrupt()) is False
 
 
-# --- Deterministic failures must end the run, not idle out its budget ------
-#
-# December 2026: LiteLLM 1.112 began passing ``structured_output=`` to the
-# method our reasoning-only patch wraps. The fixed wrapper signature raised a
-# TypeError that LiteLLM re-raised as APIConnectionError, which was retried
-# until the 15-20 h budget ended: every trial sat at "agent running" with zero
-# steps, and the untouched workspace was then graded.
-
-
 def test_reasoning_only_patch_forwards_arguments_it_does_not_know(monkeypatch):
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         LiteLLMResponsesTransformationHandler as Handler,
@@ -724,7 +715,6 @@ async def test_the_same_error_five_times_ends_a_budgeted_run(monkeypatch):
 
     async def deterministic(**kwargs):
         calls["n"] += 1
-        # Request ids and counters differ per attempt; the failure does not.
         raise RuntimeError(f"upstream rejected request req_{calls['n']}")
 
     monkeypatch.setattr(_litellm, "acompletion", deterministic)
@@ -749,7 +739,7 @@ async def test_different_errors_do_not_count_as_repeats(monkeypatch):
     monkeypatch.setattr("tenacity.wait_random_exponential", lambda **_: 0)
     with pytest.raises(RuntimeError):
         await _budgeted_llm(calls, stop_after=12).query([], tools=None)
-    assert calls["n"] == 12  # stopped by the budget, never by the repeat rule
+    assert calls["n"] == 12
 
 
 @pytest.mark.asyncio
@@ -785,9 +775,6 @@ async def test_outages_still_retry_until_the_budget_ends(monkeypatch, outage):
 
 
 def test_reasoning_only_patch_accepts_the_installed_litellm_signature():
-    """Contract with whichever LiteLLM is installed: every parameter of the
-    original method must still be accepted after patching. Run this suite
-    against the consumer's LiteLLM pin (Oddish's lock), not only ours."""
     import inspect
 
     from litellm.completion_extras.litellm_responses_transformation.transformation import (

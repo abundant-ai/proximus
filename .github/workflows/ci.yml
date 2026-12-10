@@ -41,10 +41,6 @@ jobs:
           uv build
           uv run --locked python scripts/verify_wheel.py dist/harbor_proximus-*.whl
 
-  # Our lock trails what consumers install (Oddish moved to LiteLLM 1.112 while
-  # this lock stayed on 1.105). The LiteLLM-facing tests also run against the
-  # newest release, so a private-API change fails here before it ships.
-  # Weekly as well: a new LiteLLM can break us with no commit on our side.
   litellm-latest:
     runs-on: ubuntu-latest
     steps:

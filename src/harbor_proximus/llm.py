@@ -236,9 +236,6 @@ def is_responses_unknown_item_error(error: BaseException) -> bool:
     return "unknown items in responses api response" in _error_text(error)
 
 
-# A bug in the client stack (Proximus's own LiteLLM patch, or a LiteLLM API
-# change) surfaces wrapped in APIConnectionError. It fails the same way on every
-# replay, so retrying only burns the run budget with zero agent steps.
 _CLIENT_BUG_TYPES = (TypeError, AttributeError, ImportError, NameError)
 _CLIENT_BUG_RE = re.compile(
     r"got an unexpected keyword argument"
@@ -250,7 +247,6 @@ _CLIENT_BUG_RE = re.compile(
 
 
 def is_client_bug_error(error: BaseException) -> bool:
-    """A programming error in the client stack, not a provider failure."""
     seen: set[int] = set()
     cause: BaseException | None = error
     while cause is not None and id(cause) not in seen:
@@ -387,9 +383,6 @@ def _install_litellm_reasoning_only_patch() -> None:
         return
 
     def wrapped(output_items: list[Any], *args: Any, **kwargs: Any) -> list[Any]:
-        # Forward everything: LiteLLM adds parameters to this private method
-        # (1.112 added ``structured_output``), and a fixed signature here
-        # turns each addition into a failure on every model call.
         choices = orig(output_items, *args, **kwargs)
         if choices:
             return choices
@@ -427,10 +420,6 @@ CACHE_CONTROL: dict[str, Any] = {"type": "ephemeral", "ttl": "1h"}
 # provider outage, leaving runs falsely looking healthy.
 LLM_RETRIES = 12
 LLM_RETRY_MAX_WAIT_SEC = 300.0
-# Budgeted runs otherwise retry until the budget ends. An error that repeats
-# verbatim this many times in a row is deterministic, so the run fails instead
-# of idling for hours with zero agent steps. Provider and network outages are
-# exempt: they repeat verbatim too, and waiting them out is the point.
 MAX_IDENTICAL_FAILURES = 5
 _TRANSIENT_TYPES = (
     litellm.exceptions.RateLimitError,
@@ -464,16 +453,10 @@ def _is_transient_outage(error: BaseException) -> bool:
 
 
 def _failure_fingerprint(error: BaseException) -> str:
-    """Type plus message, with request ids, addresses and numbers removed."""
     return f"{type(error).__qualname__}:{_VOLATILE_RE.sub('#', _error_text(error))}"
 
 
 class _StopOnRepeatedFailure(tenacity.stop.stop_base):
-    """Stop after ``limit`` consecutive identical non-transient failures.
-
-    Stateful: build one per retry loop.
-    """
-
     def __init__(self, limit: int = MAX_IDENTICAL_FAILURES):
         self._limit = limit
         self._last: str | None = None
