@@ -774,6 +774,12 @@ async def test_different_errors_do_not_count_as_repeats(monkeypatch):
         lambda: __import__("litellm").exceptions.APIConnectionError(
             "Connection refused", "openai", "m"
         ),
+        lambda: __import__("litellm").exceptions.APIConnectionError(
+            "All connection attempts failed", "openai", "m"
+        ),
+        lambda: __import__("litellm").exceptions.APIConnectionError(
+            "XaiException - ", "xai", "m"
+        ),
         lambda: __import__("litellm").exceptions.BadRequestError(
             "RESOURCE_EXHAUSTED: Quota exceeded, retryDelay 14.403979925s",
             "gemini/gemini-test",
@@ -783,7 +789,15 @@ async def test_different_errors_do_not_count_as_repeats(monkeypatch):
             "Invalid prompt: flagged", "gpt-5.4", "openai"
         ),
     ],
-    ids=["rate-limit", "unavailable", "network", "google-quota", "content-policy"],
+    ids=[
+        "rate-limit",
+        "unavailable",
+        "network",
+        "connect-failed",
+        "empty-connection-error",
+        "google-quota",
+        "content-policy",
+    ],
 )
 async def test_outages_still_retry_until_the_budget_ends(monkeypatch, outage):
     import litellm as _litellm

@@ -444,6 +444,8 @@ def _is_transient_outage(error: BaseException) -> bool:
         return True
     if is_client_bug_error(error):
         return False
+    if isinstance(error, litellm.exceptions.APIConnectionError):
+        return True
     return bool(_NETWORK_RE.search(_error_text(error)))
 
 
