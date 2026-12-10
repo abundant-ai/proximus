@@ -236,6 +236,34 @@ def is_responses_unknown_item_error(error: BaseException) -> bool:
     return "unknown items in responses api response" in _error_text(error)
 
 
+# A bug in the client stack (Proximus's own LiteLLM patch, or a LiteLLM API
+# change) surfaces wrapped in APIConnectionError. It fails the same way on every
+# replay, so retrying only burns the run budget with zero agent steps.
+_CLIENT_BUG_TYPES = (TypeError, AttributeError, ImportError, NameError)
+_CLIENT_BUG_RE = re.compile(
+    r"got an unexpected keyword argument"
+    r"|missing \d+ required (?:positional|keyword-only) argument"
+    r"|takes \d+ positional arguments? but \d+ (?:were|was) given"
+    r"|object has no attribute"
+    r"|cannot import name"
+)
+
+
+def is_client_bug_error(error: BaseException) -> bool:
+    """A programming error in the client stack, not a provider failure."""
+    seen: set[int] = set()
+    cause: BaseException | None = error
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, _CLIENT_BUG_TYPES):
+            return True
+        cause = cause.__cause__ or cause.__context__
+    original = getattr(error, "original_exception", None)
+    if isinstance(original, _CLIENT_BUG_TYPES):
+        return True
+    return _CLIENT_BUG_RE.search(_error_text(error)) is not None
+
+
 def _is_retryable(error: BaseException) -> bool:
     """ContentPolicyViolationError is retryable despite subclassing
     BadRequestError: OpenAI's `invalid_prompt` fires nondeterministically
@@ -273,6 +301,8 @@ def _is_retryable(error: BaseException) -> bool:
         # re-raises unmapped (the token-plan 413 arrived as AnthropicError).
         return False
     if isinstance(error, ProviderRetryBudgetError):
+        return False
+    if is_client_bug_error(error):
         return False
     if is_responses_unknown_item_error(error):
         # Same response, same missing message/tool
@@ -356,11 +386,11 @@ def _install_litellm_reasoning_only_patch() -> None:
     if getattr(orig, "_proximus_reasoning_only", False):
         return
 
-    def wrapped(
-        output_items: list[Any],
-        handle_raw_dict_callback: Callable | None = None,
-    ) -> list[Any]:
-        choices = orig(output_items, handle_raw_dict_callback=handle_raw_dict_callback)
+    def wrapped(output_items: list[Any], *args: Any, **kwargs: Any) -> list[Any]:
+        # Forward everything: LiteLLM adds parameters to this private method
+        # (1.112 added ``structured_output``), and a fixed signature here
+        # turns each addition into a failure on every model call.
+        choices = orig(output_items, *args, **kwargs)
         if choices:
             return choices
         items = list(output_items or [])
@@ -397,9 +427,68 @@ CACHE_CONTROL: dict[str, Any] = {"type": "ephemeral", "ttl": "1h"}
 # provider outage, leaving runs falsely looking healthy.
 LLM_RETRIES = 12
 LLM_RETRY_MAX_WAIT_SEC = 300.0
+# Budgeted runs otherwise retry until the budget ends. An error that repeats
+# verbatim this many times in a row is deterministic, so the run fails instead
+# of idling for hours with zero agent steps. Provider and network outages are
+# exempt: they repeat verbatim too, and waiting them out is the point.
+MAX_IDENTICAL_FAILURES = 5
+_TRANSIENT_TYPES = (
+    litellm.exceptions.RateLimitError,
+    litellm.exceptions.Timeout,
+    litellm.exceptions.ServiceUnavailableError,
+    litellm.exceptions.InternalServerError,
+    litellm.exceptions.BadGatewayError,
+)
+_NETWORK_RE = re.compile(
+    r"connection (?:refused|reset|aborted|closed|error)|timed out|timeout"
+    r"|name resolution|name or service not known|server disconnected"
+    r"|remote end closed|eof occurred|ssl|network is unreachable"
+)
+_VOLATILE_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|0x[0-9a-f]+|\d+"
+)
 # Per request timeout: 30 mins
 LLM_TIMEOUT_SEC = 1800.0
 _SECRET_TOKEN_RE = re.compile(r"\b(?:ak|sk)-[A-Za-z0-9_-]+\b")
+
+
+def _is_transient_outage(error: BaseException) -> bool:
+    if isinstance(error, _TRANSIENT_TYPES):
+        return True
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int) and (status == 429 or status >= 500):
+        return True
+    return not is_client_bug_error(error) and bool(
+        _NETWORK_RE.search(_error_text(error))
+    )
+
+
+def _failure_fingerprint(error: BaseException) -> str:
+    """Type plus message, with request ids, addresses and numbers removed."""
+    return f"{type(error).__qualname__}:{_VOLATILE_RE.sub('#', _error_text(error))}"
+
+
+class _StopOnRepeatedFailure(tenacity.stop.stop_base):
+    """Stop after ``limit`` consecutive identical non-transient failures.
+
+    Stateful: build one per retry loop.
+    """
+
+    def __init__(self, limit: int = MAX_IDENTICAL_FAILURES):
+        self._limit = limit
+        self._last: str | None = None
+        self._count = 0
+
+    @override
+    def __call__(self, retry_state: tenacity.RetryCallState) -> bool:
+        error = retry_state.outcome.exception() if retry_state.outcome else None
+        if error is None or _is_transient_outage(error):
+            self._last, self._count = None, 0
+            return False
+        fingerprint = _failure_fingerprint(error)
+        self._count = self._count + 1 if fingerprint == self._last else 1
+        self._last = fingerprint
+        return self._count >= self._limit
 
 
 class _WaitCappedByBudget(tenacity.wait.wait_base):
@@ -771,7 +860,8 @@ class LLM:
         tools: list[dict[str, Any]] | None,
     ) -> ParsedResponse:
         stops: list[tenacity.stop.stop_base] = [
-            _StopWhenBudgetSpent(self._remaining_sec)
+            _StopWhenBudgetSpent(self._remaining_sec),
+            _StopOnRepeatedFailure(),
         ]
         if self._remaining_sec() is None:
             stops.append(tenacity.stop_after_attempt(LLM_RETRIES))

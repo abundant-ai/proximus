@@ -625,3 +625,184 @@ def test_cancellation_is_never_retried():
     assert _is_retryable(asyncio.CancelledError()) is False
     assert _is_retryable(GeneratorExit()) is False
     assert _is_retryable(KeyboardInterrupt()) is False
+
+
+# --- Deterministic failures must end the run, not idle out its budget ------
+#
+# December 2026: LiteLLM 1.112 began passing ``structured_output=`` to the
+# method our reasoning-only patch wraps. The fixed wrapper signature raised a
+# TypeError that LiteLLM re-raised as APIConnectionError, which was retried
+# until the 15-20 h budget ended: every trial sat at "agent running" with zero
+# steps, and the untouched workspace was then graded.
+
+
+def test_reasoning_only_patch_forwards_arguments_it_does_not_know(monkeypatch):
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler as Handler,
+    )
+
+    import harbor_proximus.llm as llm_mod
+
+    seen: dict = {}
+
+    def newer_litellm(output_items, handle_raw_dict_callback=None, **kwargs):
+        seen.update(kwargs, callback=handle_raw_dict_callback)
+        return ["choice"]
+
+    monkeypatch.setattr(
+        Handler, "_convert_response_output_to_choices", staticmethod(newer_litellm)
+    )
+    llm_mod._install_litellm_reasoning_only_patch()
+    callback = object()
+    out = Handler._convert_response_output_to_choices(
+        [], handle_raw_dict_callback=callback, structured_output=True, completed=True
+    )
+    assert out == ["choice"]
+    assert seen == {"structured_output": True, "completed": True, "callback": callback}
+
+
+def test_client_bug_errors_are_not_retried():
+    from litellm.exceptions import APIConnectionError as LiteLLMAPIConnectionError
+
+    from harbor_proximus.llm import _is_retryable, is_client_bug_error
+
+    wrapped_type_error = LiteLLMAPIConnectionError(
+        "APIConnectionError: OpenAIException - _install_litellm_reasoning_only_patch."
+        "<locals>.wrapped() got an unexpected keyword argument 'structured_output'",
+        "openai",
+        "gpt-6.2-astra",
+    )
+    assert is_client_bug_error(wrapped_type_error) is True
+    assert _is_retryable(wrapped_type_error) is False
+
+    chained = LiteLLMAPIConnectionError("boom", "openai", "m")
+    chained.__cause__ = AttributeError("'NoneType' object has no attribute 'x'")
+    assert is_client_bug_error(chained) is True
+
+    network = LiteLLMAPIConnectionError("connection reset by peer", "openai", "m")
+    assert is_client_bug_error(network) is False
+    assert _is_retryable(network) is True
+
+
+def _budgeted_llm(calls: dict, stop_after: int = 50) -> LLM:
+    return LLM(
+        "openai/gpt-5.4",
+        ProximusConfig(time_budget_sec=600),
+        remaining_sec=lambda: 0.0 if calls["n"] >= stop_after else 500.0,
+        logger=logging.getLogger("t"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_bug_fails_on_the_first_attempt_of_a_budgeted_run(monkeypatch):
+    import litellm as _litellm
+
+    calls = {"n": 0}
+
+    async def broken_client(**kwargs):
+        calls["n"] += 1
+        raise _litellm.exceptions.APIConnectionError(
+            "wrapped() got an unexpected keyword argument 'structured_output'",
+            "openai",
+            "m",
+        )
+
+    monkeypatch.setattr(_litellm, "acompletion", broken_client)
+    monkeypatch.setattr("tenacity.wait_random_exponential", lambda **_: 0)
+    with pytest.raises(_litellm.exceptions.APIConnectionError):
+        await _budgeted_llm(calls).query([], tools=None)
+    assert calls["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_the_same_error_five_times_ends_a_budgeted_run(monkeypatch):
+    import litellm as _litellm
+
+    from harbor_proximus.llm import MAX_IDENTICAL_FAILURES
+
+    calls = {"n": 0}
+
+    async def deterministic(**kwargs):
+        calls["n"] += 1
+        # Request ids and counters differ per attempt; the failure does not.
+        raise RuntimeError(f"upstream rejected request req_{calls['n']}")
+
+    monkeypatch.setattr(_litellm, "acompletion", deterministic)
+    monkeypatch.setattr("tenacity.wait_random_exponential", lambda **_: 0)
+    with pytest.raises(RuntimeError):
+        await _budgeted_llm(calls).query([], tools=None)
+    assert MAX_IDENTICAL_FAILURES == 5
+    assert calls["n"] == 5
+
+
+@pytest.mark.asyncio
+async def test_different_errors_do_not_count_as_repeats(monkeypatch):
+    import litellm as _litellm
+
+    calls = {"n": 0}
+
+    async def flaky(**kwargs):
+        calls["n"] += 1
+        raise RuntimeError("first kind" if calls["n"] % 2 else "second kind")
+
+    monkeypatch.setattr(_litellm, "acompletion", flaky)
+    monkeypatch.setattr("tenacity.wait_random_exponential", lambda **_: 0)
+    with pytest.raises(RuntimeError):
+        await _budgeted_llm(calls, stop_after=12).query([], tools=None)
+    assert calls["n"] == 12  # stopped by the budget, never by the repeat rule
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outage",
+    [
+        lambda: __import__("litellm").exceptions.RateLimitError(
+            "slow down", "openai", "m"
+        ),
+        lambda: __import__("litellm").exceptions.ServiceUnavailableError(
+            "503", "openai", "m"
+        ),
+        lambda: __import__("litellm").exceptions.APIConnectionError(
+            "Connection refused", "openai", "m"
+        ),
+    ],
+    ids=["rate-limit", "unavailable", "network"],
+)
+async def test_outages_still_retry_until_the_budget_ends(monkeypatch, outage):
+    import litellm as _litellm
+
+    calls = {"n": 0}
+
+    async def down(**kwargs):
+        calls["n"] += 1
+        raise outage()
+
+    monkeypatch.setattr(_litellm, "acompletion", down)
+    monkeypatch.setattr("tenacity.wait_random_exponential", lambda **_: 0)
+    with pytest.raises(Exception):
+        await _budgeted_llm(calls, stop_after=20).query([], tools=None)
+    assert calls["n"] == 20
+
+
+def test_reasoning_only_patch_accepts_the_installed_litellm_signature():
+    """Contract with whichever LiteLLM is installed: every parameter of the
+    original method must still be accepted after patching. Run this suite
+    against the consumer's LiteLLM pin (Oddish's lock), not only ours."""
+    import inspect
+
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler as Handler,
+    )
+
+    import harbor_proximus.llm as llm_mod
+
+    llm_mod._install_litellm_reasoning_only_patch()
+    patched = Handler._convert_response_output_to_choices
+    original = inspect.getclosurevars(patched).nonlocals["orig"]
+    kwargs = {
+        name: param.default
+        for name, param in inspect.signature(original).parameters.items()
+        if name != "output_items" and param.default is not inspect.Parameter.empty
+    }
+    choices = patched([], **kwargs)
+    assert len(choices) == 1 and choices[0].message.content == ""
